@@ -1,0 +1,34 @@
+{
+  "id": "account-quota",
+  "name": "账号额度",
+  "version": "1.7.4",
+  "description": "顶栏显示已启用账号，详情查看订阅日期、额度、重置倒计时和重置券。",
+  "engines": {
+    "codexpp": ">=2.8.0 <3"
+  },
+  "renderer": [
+    "renderer.js"
+  ],
+  "backend": {
+    "script": "backend/main.mjs"
+  },
+  "config": {
+    "refreshSeconds": {
+      "type": "number",
+      "title": "自动刷新间隔（秒）",
+      "default": 60,
+      "min": 60,
+      "max": 600
+    },
+    "gatewayFile": {
+      "type": "string",
+      "title": "供应商池文件（通常留空）",
+      "description": "默认读取 Codex++ 状态目录中的 gateway.json。",
+      "format": "file",
+      "extensions": [
+        "json"
+      ],
+      "default": ""
+    }
+  }
+}

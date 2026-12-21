@@ -197,7 +197,10 @@ export default function createBackend({ config = {}, dataDir } = {}, dependencie
     const accounts = [];
     const seen = new Set();
     const providers = gateway.providers || [];
-    for (const provider of [...providers].sort((a,b) => Number(a.enabled === false) - Number(b.enabled === false))) {
+    const excluded = new Set(gateway.bindings?.codex?.poolExclude ?? []);
+    const enabled = p => p.enabled !== false && !excluded.has(p.relay?.id);
+    for (const provider of providers) {
+      if (!enabled(provider)) continue;
       const relay = provider.relay || {};
       let auth;
       try { auth = typeof relay.authContents === "string" ? JSON.parse(relay.authContents || "{}") : relay.authContents; }
@@ -209,7 +212,7 @@ export default function createBackend({ config = {}, dataDir } = {}, dependencie
       seen.add(tokens.account_id);
       const label = maskEmail(relay.name) || `ChatGPT 账号 ${accounts.length + 1}`;
       accounts.push({
-        id: String(relay.id), label, enabled: provider.enabled !== false,
+        id: String(relay.id), label, enabled: true,
         token: tokens.access_token, accountId: tokens.account_id, idToken: tokens.id_token,
       });
     }

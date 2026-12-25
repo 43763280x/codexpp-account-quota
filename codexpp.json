@@ -1,7 +1,7 @@
 {
   "id": "account-quota",
   "name": "账号额度",
-  "version": "1.7.6",
+  "version": "1.8.0",
   "preview": "media/overview.png",
   "screenshots": [
     "media/overview.png",
@@ -9,7 +9,7 @@
     "media/confirm.png",
     "media/result.png"
   ],
-  "description": "顶栏显示已启用账号，详情查看订阅日期、额度、重置倒计时和重置券。",
+  "description": "顶栏显示已启用账号，详情查看订阅状态、宽限期、额度、重置倒计时和重置券。",
   "engines": {
     "codexpp": ">=2.8.0 <3"
   },

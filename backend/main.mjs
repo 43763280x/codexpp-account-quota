@@ -7,21 +7,28 @@ import { setTimeout as wait } from "node:timers/promises";
 const ENDPOINT = "https://chatgpt.com/backend-api/wham/usage";
 const CREDITS = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
 const STALE_MS = 180000;
-const beijingDay = ms => Math.floor((ms + 8 * 3600000) / 86400000);
+const CHECK = "https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27";
+const states = new Set(["normal","cancelled","inactive","grace","overdue","unknown"]);
+const timestamp = value => typeof value === "string" ? finite(Date.parse(value)) : null;
 
-// Display-only metadata from the existing local login. Never send the ID token to the UI.
-function readPeriod(account, day) {
-  const result = { day, until: null, checked: null, mismatch: false };
-  try {
-    const payload = JSON.parse(Buffer.from(account.idToken.split(".")[1], "base64url").toString());
-    const info = payload["https://api.openai.com/auth"];
-    if (info?.chatgpt_account_id !== account.accountId) return result;
-    const email = maskEmail(payload.email);
-    result.mismatch = !!email && account.label.includes("@") && email.toLowerCase() !== account.label.toLowerCase();
-    result.until = finite(Date.parse(info.chatgpt_subscription_active_until));
-    result.checked = finite(Date.parse(info.chatgpt_subscription_last_checked));
-  } catch { /* No usable period in this login. Cache the miss for today too. */ }
-  return result;
+export function subscription(raw, id, checked) {
+  const entry = raw?.accounts?.[id];
+  const e = entry?.entitlement;
+  const unknown = { state: "unknown", checked, until: null, renew: false };
+  if (!e || entry.account?.account_id !== id) return unknown;
+  if (e.has_active_subscription === false) return { ...unknown, state: "inactive" };
+  if (e.has_active_subscription !== true) return unknown;
+  const end = timestamp(e.grace_period_end_timestamp);
+  if (e.is_delinquent === true) {
+    return { checked, state: end > checked ? "grace" : "overdue", until: end, renew: false };
+  }
+  if (e.is_delinquent !== false || end > checked || e.grace_period_id) return unknown;
+  const last = entry.last_active_subscription;
+  const stopped = !!e.cancels_at || (last?.subscription_id && last.subscription_id === e.subscription_id && last.will_renew === false);
+  const renew = !stopped && timestamp(e.renews_at) != null;
+  const until = timestamp(stopped ? e.cancels_at : e.renews_at) ?? timestamp(e.expires_at);
+  if (until != null && until <= checked) return unknown;
+  return { checked, state: stopped ? "cancelled" : "normal", until, renew };
 }
 
 function finite(value) {
@@ -147,8 +154,8 @@ export default function createBackend({ config = {}, dataDir } = {}, dependencie
       for (const item of saved.records.slice(0, 100)) {
         if (!/^[a-f0-9]{64}$/.test(item.key)) continue;
         const p = item.period;
-        if (Number.isInteger(p?.day)) periods.set(item.key, {
-          day: p.day, until: finite(p.until), checked: finite(p.checked), mismatch: p.mismatch === true
+        if (states.has(p?.state) && finite(p.checked)) periods.set(item.key, {
+          state: p.state, checked: finite(p.checked), until: finite(p.until), renew: p.renew === true
         });
         const c = item.credits;
         if (c && finite(c.at) && now() >= c.at && now() - c.at < 600000) {
@@ -212,8 +219,8 @@ export default function createBackend({ config = {}, dataDir } = {}, dependencie
       seen.add(tokens.account_id);
       const label = maskEmail(relay.name) || `ChatGPT 账号 ${accounts.length + 1}`;
       accounts.push({
-        id: String(relay.id), label, enabled: true,
-        token: tokens.access_token, accountId: tokens.account_id, idToken: tokens.id_token,
+        id: String(relay.id), label, enabled: true, idToken: tokens.id_token,
+        token: tokens.access_token, accountId: tokens.account_id,
       });
     }
     return { accounts };
@@ -226,6 +233,15 @@ export default function createBackend({ config = {}, dataDir } = {}, dependencie
       redirect: "error",
       signal: AbortSignal.timeout(timeout),
     });
+  }
+
+  async function querySubscription(account) {
+    let raw;
+    try {
+      const response = await get(account, CHECK, 6000);
+      if (response.ok) raw = await response.json();
+    } catch { /* Keep billing failures independent of usage. */ }
+    periods.set(identity(account), subscription(raw, account.accountId, now()));
   }
 
   async function queryCredits(account) {
@@ -378,16 +394,11 @@ export default function createBackend({ config = {}, dataDir } = {}, dependencie
         if (!inFlight) inFlight = (async () => {
           await loadCache();
           const { accounts } = await loadAccounts();
-          let changed = false;
-          if (params.daily === true && !params.force) {
-            const day = beijingDay(now());
-            for (const account of accounts) {
-              const key = identity(account);
-              if (periods.get(key)?.day === day) continue;
-              periods.set(key, readPeriod(account, day));
-              changed = true;
-            }
-          }
+          const checks = (params.daily || params.force || params.includeSubscription) ? accounts.filter(a => {
+            const p = periods.get(identity(a));
+            if (!p || now() < p.checked || (p.until > p.checked && p.until <= now())) return true;
+            return now() - p.checked >= (params.force ? 15000 : p.state === "unknown" ? 180000 : 900000);
+          }) : [];
           const seconds = Math.min(600, Math.max(60, Number(config.refreshSeconds) || 60));
           const interval = params.force === true ? 15000 : seconds * 1000;
           const reuse = lastAttempt && now() - lastAttempt < interval && accounts.every(account => cache.has(identity(account)) || errors.has(identity(account)));
@@ -402,17 +413,24 @@ export default function createBackend({ config = {}, dataDir } = {}, dependencie
               (c.data?.expiresAt && c.data.expiresAt <= now());
           }) : [];
           // Never pass the array index as query's optional timeout.
-          await Promise.all([...pending.map(queryCredits), ...(reuse ? [] : accounts.map(account => query(account)))]);
+          await Promise.all([...checks.map(querySubscription), ...pending.map(queryCredits), ...(reuse ? [] : accounts.map(account => query(account)))]);
           const result = { accounts: accounts.map(account => {
             const key = identity(account);
             const row = presentAccount(account, cache.get(key), errors.get(key) || "", now());
             if (account.enabled && !row.stale && idle(row) && row.windows.every(w => w.remaining > 0))
               row.startBinding = binding(account);
             row.period = periods.get(key) ?? null;
+            try {
+              const payload = JSON.parse(Buffer.from(account.idToken.split(".")[1], "base64url").toString());
+              const email = maskEmail(payload.email);
+              if (payload["https://api.openai.com/auth"]?.chatgpt_account_id === account.accountId &&
+                  email && account.label.includes("@") && email.toLowerCase() !== account.label.toLowerCase())
+                row.mismatch = true;
+            } catch { /* Optional display hint only. */ }
             if (params.includeCredits) row.credits = credits.get(key)?.data ?? null;
             return row;
           }), checkedAt: lastAttempt };
-          if (changed || !reuse || pending.length) await saveCache(accounts);
+          if (checks.length || !reuse || pending.length) await saveCache(accounts);
           return result;
         })().finally(() => { inFlight = null; });
         return await inFlight;

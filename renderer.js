@@ -138,7 +138,7 @@
         sending.delete(id);
         if (!sending.size && refreshDue) {
           refreshDue = false;
-          void refresh(false, true);
+          void refresh(false);
         } else renderPanel();
       }
     }
@@ -191,24 +191,31 @@
     });
     function appendPeriod(card, account) {
       const p = account.period;
-      if (!p?.until) {
-        card.append(el("div", "meta", p ? "订阅日期未知" : "订阅信息待同步"));
-        return;
-      }
-      const delta = p.until - Date.now();
-      const hours = Math.floor(Math.abs(delta) / 3600000);
-      const duration = hours ? `${hours >= 24 ? Math.floor(hours / 24) + "天" : ""}${hours % 24 ? hours % 24 + "小时" : ""}` : "不足1小时";
-      const plus = !account.stale && account.plan?.toLowerCase() === "plus";
-      const status = delta > 0 ? `订阅剩余 ${duration}` :
-        `${plus ? "疑似挽留期" : "续订状态待确认"} · 已过期 ${duration}`;
-      const line = el("div", "", status);
+      const now = Date.now();
+      const expired = p?.until != null && p.until <= now;
+      const state = !p?.checked || now - p.checked > 1200000 || now < p.checked ||
+        (expired && p.state !== "overdue") ? "unknown" : p.state;
+      const labels = {
+        normal: ["订阅正常", "#199e71"], cancelled: ["已关闭续费", "#c98516"],
+        grace: ["付款逾期 · 宽限期", "#a073dc"], overdue: ["付款逾期 · 请检查付款方式", "#df5555"],
+        inactive: ["无有效订阅", "inherit"], unknown: ["续费状态待确认", "inherit"]
+      };
+      const [label, color] = labels[state] || labels.unknown;
+      const minutes = Math.ceil((p?.until - now) / 60000);
+      const hours = Math.floor(minutes / 60);
+      const duration = hours >= 24 ? Math.floor(hours / 24) + "天" + hours % 24 + "小时" :
+        hours ? hours + "小时" + minutes % 60 + "分钟" : minutes + "分钟";
+      const countdown = ["normal", "cancelled", "grace"].includes(state) && minutes > 0;
+      const line = el("div", "", label + (countdown ? " · 剩余 " + duration : ""));
       line.style.cssText = "font-size:12px;font-weight:600;margin-top:6px";
-      line.style.color = delta <= 0 ? (plus ? "#a073dc" : "inherit") :
-        hours < 72 ? "#df5555" : hours < 168 ? "#c98516" : "#199e71";
-      const date = el("div", "meta", `本期截止 ${bjDate.format(p.until)}（北京）`);
-      date.title = `本地登录记录${p.checked ? " · 核验于 " + bjDate.format(p.checked) + "（北京）" : ""}，续费后日期可能延迟更新`;
-      card.append(line, date);
-      if (p.mismatch) card.append(el("div", "meta", "登录邮箱与供应商名称不同，日期按登录账号显示"));
+      line.style.color = state === "normal" && countdown && hours < 168 ? (hours < 72 ? "#df5555" : "#c98516") : color;
+      if (p?.checked) line.title = "订阅核验于 " + bjDate.format(p.checked) + "（北京）";
+      card.append(line);
+      if (p?.until && state !== "unknown") {
+        const title = state === "grace" ? "宽限截止" : state === "overdue" ? "宽限已结束" : p.renew ? "预计续费" : "权益截止";
+        card.append(el("div", "meta", title + " " + bjDate.format(p.until) + "（北京）"));
+      }
+      if (state === "grace") card.append(el("div", "meta", "请在 ChatGPT 检查付款方式"));
     }
     function renderPanel() {
       if (!open || ctx.disposed || dialog) return;
@@ -236,6 +243,7 @@
         info.append(el("h3", "", account.label));
         info.append(el("div", "meta", `ChatGPT ${account.plan || "订阅"}${account.enabled ? "" : " · 供应商已停用"}`));
         appendPeriod(info, account);
+        if (account.mismatch) info.append(el("div", "meta", "登录邮箱与供应商名称不同，订阅按登录账号显示"));
         const coupon = account.credits;
         const status = coupon ? `可用 ${coupon.count} 张` : loading ? "查询中…" : "暂时未知";
         const line = el("div", "summary reset-credits");
@@ -293,7 +301,7 @@
         if (!account.windows.some(w => w.minutes === 300) && account.windows.some(w => w.minutes === 10080)) card.append(el("div", "meta", "官方接口仅返回每周窗口。"));
         cards.append(article);
       }
-      panel.append(el("footer", "", `额度每 ${Math.max(60, Number(ctx.config.refreshSeconds) || 60)} 秒刷新，重置与更新用本机时间 · 订阅日期每天从本地登录记录同步一次（北京时间）`));
+      panel.append(el("footer", "", `额度每 ${Math.max(60, Number(ctx.config.refreshSeconds) || 60)} 秒刷新，重置与更新用本机时间 · 订阅状态每 15 分钟核验，可手动刷新（北京时间）`));
       if (focusedAction) panel.querySelector(`[data-action="${focusedAction}"]`)?.focus();
     }
     {
@@ -376,7 +384,7 @@
       ctx.listen(window, "resize", () => layout(true));
       if (navigator.windowControlsOverlay) ctx.listen(navigator.windowControlsOverlay, "geometrychange", () => layout(true));
     }
-    async function refresh(force, daily = false) {
+    async function refresh(force) {
       if (loading || ctx.disposed || dialog || submitting) return;
       if (sending.size) { refreshDue = true; return; }
       loading = true;
@@ -386,12 +394,12 @@
       renderPanel();
       try {
         let next;
-        try { next = await ctx.backend.call("snapshot", { force, includeCredits, daily }); }
+        try { next = await ctx.backend.call("snapshot", { force, includeCredits, includeSubscription: true }); }
         catch (failure) {
           // A completed short-lived worker may still have an old host registry
           // entry. One read-only retry lets Codex++ replace that dead worker.
           if (!/后台.*(退出|回应)|pipe|EPIPE/i.test(String(failure?.message || ""))) throw failure;
-          next = await ctx.backend.call("snapshot", { force, includeCredits, daily });
+          next = await ctx.backend.call("snapshot", { force, includeCredits, includeSubscription: true });
         }
         if (ctx.disposed) return;
         if (!Array.isArray(next?.accounts)) throw new Error("后台未返回账号额度");
@@ -399,7 +407,7 @@
       } catch (failure) {
         if (ctx.disposed) return;
         error = String(failure?.message || "读取额度失败").slice(0, 240);
-        snapshot = { ...snapshot, accounts: snapshot.accounts.map(account => ({ ...account, credits: null, stale: true })) };
+        snapshot = { ...snapshot, accounts: snapshot.accounts.map(account => ({ ...account, credits: null, period: null, stale: true })) };
       } finally {
         loading = false;
         if (!ctx.disposed) { for (const update of subscribers) update(); renderPanel(); }
@@ -450,8 +458,8 @@
     ctx.listen(window, "resize", () => { if (open) position(); });
     ctx.listen(document, "visibilitychange", updateCountdowns);
     ctx.setInterval(updateCountdowns, 1000);
-    ctx.setInterval(() => { if (!document.hidden) void refresh(false, true); }, Math.max(60, Number(ctx.config.refreshSeconds) || 60) * 1000);
+    ctx.setInterval(() => { if (!document.hidden) void refresh(false); }, Math.max(60, Number(ctx.config.refreshSeconds) || 60) * 1000);
     ctx.registerMenuItem({ label: "账号额度", description: "查看供应商池中各账号的剩余额度与重置时间", buttonLabel: "查看", onActivate: () => show() });
-    void refresh(false, true);
+    void refresh(false);
   });
 })();
